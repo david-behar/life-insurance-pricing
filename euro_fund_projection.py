@@ -19,6 +19,20 @@ OUTPUT_COLUMNS = [
     "profit", "premiums_pv", "profit_pv",
 ]
 
+# Assumptions a run of the run matrix may override (column name -> model reference).
+# entry_fee_rate and projection_years are fixed: they shape the product tables.
+OVERRIDABLE_ASSUMPTIONS = {
+    "guaranteed_rate": "guaranteed_rate",
+    "profit_sharing_rate": "profit_sharing_rate",
+    "asset_yield": "base_asset_yield",
+    "discount_rate": "base_discount_rate",
+    "commission_rate": "commission_rate",
+    "acquisition_expense": "acq_expense",
+    "maintenance_expense": "maint_expense",
+    "expense_inflation": "expense_inflation",
+}
+SHOCKS = {"mortality_factor": 1.0, "lapse_factor": 1.0, "rate_shift": 0.0}
+
 
 def load_model():
     """Read CashValue_ME straight from the installed lifelib package (read-only, no copy)."""
@@ -53,14 +67,7 @@ def setup_model(model, model_points, mortality, assumptions, lapse_rates):
     # Assumption references (the sensitivity loop changes some of these)
     P.mort_by_age_sex = mortality.set_index(["age", "sex"])["qx"].astype(float)
     P.lapse_by_year = lapse_rates.set_index("policy_year")["lapse_rate"].astype(float)
-    P.guaranteed_rate = float(a["guaranteed_rate"])
-    P.profit_sharing_rate = float(a["profit_sharing_rate"])
-    P.base_asset_yield = float(a["asset_yield"])
-    P.base_discount_rate = float(a["discount_rate"])
-    P.commission_rate = float(a["commission_rate"])
-    P.acq_expense = float(a["acquisition_expense"])
-    P.maint_expense = float(a["maintenance_expense"])
-    P.expense_inflation = float(a["expense_inflation"])
+    apply_assumptions(P, a)
     P.management_fee = 0.008
     P.mortality_factor = 1.0
     P.lapse_factor = 1.0
@@ -141,6 +148,12 @@ def setup_model(model, model_points, mortality, assumptions, lapse_rates):
             P.new_cells(formula=f)
 
 
+def apply_assumptions(P, a):
+    """Set the scalar assumptions (a: values indexed by parameter name)."""
+    for parameter, reference in OVERRIDABLE_ASSUMPTIONS.items():
+        setattr(P, reference, float(a[parameter]))
+
+
 def project(model, run_id, management_fee, sensitivity):
     """Run one projection and return annual cash flows per contract."""
     P = model.Projection
@@ -208,13 +221,48 @@ def by_month_maturity(P, T):
     return out
 
 
-def run_all(model_points, mortality, assumptions, lapse_rates, fee_grid, sensitivities):
+def run_matrix(model_points, assumptions, lapse_rates, fee_grid, runs, run_mortality):
+    """Project every run of the run matrix at every fee of the fee grid.
+
+    runs: one row per run, keyed by "sensitivity". Columns named after an assumption
+    override it for that run (blank = base value); shock columns default to no shock;
+    columns ending in "_table" are file paths, already loaded upstream into run_mortality
+    (columns sensitivity, age, sex, qx).
+    """
+    unknown = [c for c in runs.columns if c not in OVERRIDABLE_ASSUMPTIONS and c not in SHOCKS
+               and c not in ("sensitivity", "description") and not c.endswith("_table")]
+    if unknown:
+        raise ValueError("Run matrix columns not understood: {}. Allowed overrides: {}".format(
+            unknown, sorted(OVERRIDABLE_ASSUMPTIONS)))
+    base = assumptions.set_index("parameter")["value"].astype(float)
+
+    def mortality_of(name):
+        table = run_mortality[run_mortality["sensitivity"] == name]
+        if table.empty:
+            raise ValueError("No mortality table loaded for run '{}'".format(name))
+        return table
+
     model = load_model()
-    setup_model(model, model_points, mortality, assumptions, lapse_rates)
+    setup_model(model, model_points, mortality_of(runs["sensitivity"].iloc[0]), assumptions, lapse_rates)
+    P = model.Projection
     results = []
-    for _, sens in sensitivities.iterrows():
+    for _, run in runs.iterrows():
+        name = run["sensitivity"]
+        P.mort_by_age_sex = mortality_of(name).set_index(["age", "sex"])["qx"].astype(float)
+        a = base.copy()
+        for parameter in OVERRIDABLE_ASSUMPTIONS:
+            if parameter in run and pd.notna(run[parameter]):
+                a[parameter] = float(run[parameter])
+        apply_assumptions(P, a)
+        shocks = {k: float(run[k]) if k in run and pd.notna(run[k]) else v for k, v in SHOCKS.items()}
         for fee in fee_grid["management_fee"]:
-            run_id = "fee_{:.1f}pct__{}".format(fee * 100, sens["sensitivity"])
-            results.append(project(model, run_id, fee, sens))
+            run_id = "fee_{:.1f}pct__{}".format(fee * 100, name)
+            results.append(project(model, run_id, fee, {"sensitivity": name, **shocks}))
     model.close()
     return pd.concat(results, ignore_index=True)
+
+
+def run_all(model_points, mortality, assumptions, lapse_rates, fee_grid, sensitivities):
+    """Same mortality table for every run: a run matrix without table paths."""
+    run_mortality = pd.concat([mortality.assign(sensitivity=s) for s in sensitivities["sensitivity"]])
+    return run_matrix(model_points, assumptions, lapse_rates, fee_grid, sensitivities, run_mortality)
