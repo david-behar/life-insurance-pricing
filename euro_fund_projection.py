@@ -237,9 +237,14 @@ def run_matrix(model_points, assumptions, lapse_rates, fee_grid, runs, run_morta
     base = assumptions.set_index("parameter")["value"].astype(float)
 
     def mortality_of(name):
-        table = run_mortality[run_mortality["sensitivity"] == name]
+        table = run_mortality[run_mortality["sensitivity"] == name].dropna(subset=["qx"])
         if table.empty:
-            raise ValueError("No mortality table loaded for run '{}'".format(name))
+            raise ValueError("No mortality table found for run '{}': check its mortality_table path".format(name))
+        # Every age 0-120 for both sexes, so a broken table file stops the run here
+        missing = {(age, sex) for age in range(121) for sex in "MF"} - set(zip(table["age"], table["sex"]))
+        if missing:
+            raise ValueError("Mortality table of run '{}' misses {} age/sex rates (ages 0-120, M and F)".format(
+                name, len(missing)))
         return table
 
     model = load_model()
