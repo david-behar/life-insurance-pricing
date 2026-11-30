@@ -10,6 +10,8 @@ per group of contracts (product x cohort x onerous or not):
     RA   = BEL(stressed) - BEL(base), floored at 0
     CSM  = max(0, -(BEL + RA))           loss component = max(0, BEL + RA)
 and releases the CSM over the years in proportion to the policies in force (coverage units).
+Model points share one layout for every product: contract_id, cohort, age, sex, amount (single
+premium for savings, initial loan amount for loan insurance) and term_years.
 Simplifications: annual flows, premiums at the start of the year, other flows mid-year,
 one flat discount rate, measurement at initial recognition only.
 """
@@ -44,6 +46,7 @@ def savings_cashflows(model_points, assumptions, mortality, lapse_rates):
          "lapse_factor": a["stress_lapse_factor"], "rate_shift": 0.0},
     ])
     fee_grid = pd.DataFrame({"management_fee": [a["management_fee"]]})
+    model_points = model_points.rename(columns={"amount": "single_premium"})
     cf = savings_engine.run_all(model_points, mortality, assumptions, lapse_rates, fee_grid, runs)
     cohort = model_points.set_index("contract_id")["cohort"]
     return pd.DataFrame({
@@ -66,14 +69,14 @@ def loan_cashflows(model_points, assumptions, mortality):
     for scenario, mort_f, prep_f in [("base", 1.0, 1.0),
                                      ("stressed", a["stress_mortality_factor"], a["stress_prepayment_factor"])]:
         for mp in model_points.itertuples(index=False):
-            term = int(mp.loan_term_years)
+            term = int(mp.term_years)
             years = np.arange(1, term + 1)
             q = np.minimum(qx.reindex(list(zip(np.minimum(mp.age + years - 1, 120), [mp.sex] * term))).values * mort_f, 1.0)
             prepay = min(a["prepayment_rate"] * prep_f, 1.0)
             # In force at the start of each year, and outstanding loan (linear amortisation)
             inforce = np.concatenate([[1.0], np.cumprod((1 - q) * (1 - prepay))[:-1]])
-            outstanding = mp.loan_amount * (1 - (years - 1) / term)
-            premiums = a["premium_rate"] * mp.loan_amount * inforce
+            outstanding = mp.amount * (1 - (years - 1) / term)
+            premiums = a["premium_rate"] * mp.amount * inforce
             expenses = a["maintenance_expense"] * (1 + a["expense_inflation"]) ** (years - 1) * inforce
             expenses[0] += a["acquisition_expense"]
             out.append(pd.DataFrame({
