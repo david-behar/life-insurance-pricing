@@ -6,7 +6,7 @@ Corp moves entities to a new tag between closings, not during one.
 """
 from . import launch, run_matrix
 
-VERSION = "bricks-v1"
+VERSION = "bricks-v2"
 
 MODEL_POINTS = ["contract_id", "cohort", "age", "sex", "amount", "term_years"]
 ASSUMPTIONS = ["parameter", "value"]
@@ -21,6 +21,8 @@ def check_format(df, columns, name):
         raise ValueError("{}: missing column(s) {} (expected {})".format(name, ", ".join(missing), ", ".join(columns)))
     if df.empty:
         raise ValueError("{}: no rows".format(name))
+    if "amount" in columns and (df["amount"] <= 0).any():  # v2: the data model refuses non-positive amounts
+        raise ValueError("{}: {} contract(s) with a non-positive amount".format(name, int((df["amount"] <= 0).sum())))
     return df[columns]
 
 
